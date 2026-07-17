@@ -262,6 +262,14 @@ impl<T: Config> P2PSession<T> {
             return Err(GgrsError::NotSynchronized);
         }
 
+        /*
+         *  DESYNC DETECTION
+         */
+        if self.desync_detection != DesyncDetection::Off {
+            self.check_checksum_send_interval();
+            self.compare_local_checksums_against_peers();
+        }
+
         // This list of requests will be returned to the user
         let mut requests = Vec::new();
 
@@ -309,15 +317,7 @@ impl<T: Config> P2PSession<T> {
         self.sync_layer
             .set_last_confirmed_frame(confirmed_frame, self.sparse_saving);
 
-        /*
-         *  DESYNC DETECTION
-         */
-        // collect, send, compare and check the last checksums against the other peers
-        if self.desync_detection != DesyncDetection::Off {
-            self.check_checksum_send_interval();
-            self.compare_local_checksums_against_peers();
-        }
-
+        // Desync detection moved to the beginning of advance_frame
         /*
          *  WAIT RECOMMENDATION
          */
@@ -516,7 +516,7 @@ impl<T: Config> P2PSession<T> {
     }
 
     /// Returns all events that happened since last queried for events. If the number of stored events exceeds `MAX_EVENT_QUEUE_SIZE`, the oldest events will be discarded.
-    pub fn events(&mut self) -> Drain<GgrsEvent<T>> {
+    pub fn events(&mut self) -> Drain<'_, GgrsEvent<T>> {
         self.event_queue.drain(..)
     }
 
@@ -918,7 +918,7 @@ impl<T: Config> P2PSession<T> {
                 };
 
                 if frame_to_send <= self.sync_layer.last_confirmed_frame()
-                    && frame_to_send < self.sync_layer.last_saved_frame()
+                    && frame_to_send <= self.sync_layer.last_saved_frame()
                 {
                     let cell = self
                         .sync_layer

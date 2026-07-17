@@ -1,3 +1,5 @@
+> **Elofight fork** of [gschup/ggrs](https://github.com/gschup/ggrs). Branch `elofight-0.10.2` is tag `v0.10.2` + patches for [emufight](https://github.com/elofight/emufight).
+
 # [![GGRS LOGO](./ggrs_logo.png)](https://github.com/gschup/ggrs)
 
 [![crates.io](https://img.shields.io/crates/v/ggrs?style=for-the-badge)](https://crates.io/crates/ggrs)

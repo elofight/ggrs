@@ -30,16 +30,18 @@ const MAX_PAYLOAD: usize = 467; // 512 is max safe UDP payload, minus 45 bytes f
 pub const MAX_CHECKSUM_HISTORY_SIZE: usize = 32;
 
 fn millis_since_epoch() -> u128 {
-    #[cfg(not(target_arch = "wasm32"))]
+    // On emscripten, std::time::SystemTime works (POSIX compat), so we prefer
+    // it over js_sys::Date which requires wasm-bindgen's function table init.
+    #[cfg(all(target_arch = "wasm32", not(target_os = "emscripten")))]
+    {
+        js_sys::Date::new_0().get_time() as u128
+    }
+    #[cfg(not(all(target_arch = "wasm32", not(target_os = "emscripten"))))]
     {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("Time went backwards")
             .as_millis()
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        js_sys::Date::new_0().get_time() as u128
     }
 }
 
@@ -352,7 +354,7 @@ impl<T: Config> UdpProtocol<T> {
         self.peer_addr.clone()
     }
 
-    pub(crate) fn poll(&mut self, connect_status: &[ConnectionStatus]) -> Drain<Event<T>> {
+    pub(crate) fn poll(&mut self, connect_status: &[ConnectionStatus]) -> Drain<'_, Event<T>> {
         let now = Instant::now();
         match self.state {
             ProtocolState::Synchronizing => {
