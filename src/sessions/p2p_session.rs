@@ -13,7 +13,7 @@ use crate::{
 use tracing::{debug, trace, warn};
 
 use crate::clock::now;
-use instant::{Duration, Instant};
+use instant::Duration;
 use std::collections::vec_deque::Drain;
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap};
