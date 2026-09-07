@@ -10,6 +10,7 @@ use crate::{
 };
 use tracing::{trace, warn};
 
+use crate::clock::{millis_since_epoch, now};
 use instant::{Duration, Instant};
 use std::collections::vec_deque::Drain;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -36,22 +37,14 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_millis(200);
 /// Drives the rolling RTT and frame-advantage estimates exposed by `network_stats()`;
 /// at 200 ms this gives ~5 stat updates per second.
 const QUALITY_REPORT_INTERVAL: Duration = Duration::from_millis(200);
+/// Standalone InputAck is skipped while an ack-bearing Input send is imminent;
+/// resume after this window so a stalled sender still keeps the peer alive.
+const ACK_PIGGYBACK_WINDOW: Duration = Duration::from_millis(50);
+/// Max UDP payload for an Input body. 512 is the practical safe UDP size;
+/// leave headroom for the rest of the GGRS envelope.
+const MAX_PAYLOAD: usize = 467;
 /// Number of old checksums to keep in memory
 pub const MAX_CHECKSUM_HISTORY_SIZE: usize = 32;
-
-fn millis_since_epoch() -> u128 {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("Time went backwards")
-            .as_millis()
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        js_sys::Date::new_0().get_time() as u128
-    }
-}
 
 // byte-encoded data representing the inputs of a client, possibly for multiple players at the same time
 #[derive(Clone)]
@@ -200,6 +193,7 @@ where
     last_send_time: Instant,
     last_sync_request_time: Instant,
     last_recv_time: Instant,
+    last_ack_send_time: Instant,
 
     // debug desync
     pub(crate) pending_checksums: HashMap<Frame, u128>,
@@ -253,15 +247,15 @@ impl<T: Config> UdpProtocol<T> {
             state: ProtocolState::Initializing,
             sync_remaining_roundtrips: NUM_SYNC_PACKETS,
             sync_random_requests: HashSet::new(),
-            running_last_quality_report: Instant::now(),
-            running_last_input_recv: Instant::now(),
+            running_last_quality_report: now(),
+            running_last_input_recv: now(),
             disconnect_notify_sent: false,
             disconnect_event_sent: false,
 
             // constants
             disconnect_timeout,
             disconnect_notify_start,
-            shutdown_timeout: Instant::now(),
+            shutdown_timeout: now(),
             fps,
             magic,
 
@@ -284,9 +278,10 @@ impl<T: Config> UdpProtocol<T> {
             // network
             stats_start_time: 0,
             round_trip_time: 0,
-            last_send_time: Instant::now(),
-            last_sync_request_time: Instant::now(),
-            last_recv_time: Instant::now(),
+            last_send_time: now(),
+            last_sync_request_time: now(),
+            last_recv_time: now(),
+            last_ack_send_time: now(),
 
             // debug desync
             pending_checksums: HashMap::new(),
@@ -299,10 +294,13 @@ impl<T: Config> UdpProtocol<T> {
             return;
         }
         // Estimate which frame the other client is on by looking at the last frame they gave us plus some delta for the packet roundtrip time.
-        let ping = i32::try_from(self.round_trip_time / 2).unwrap_or(i32::MAX);
+        // Cap one-way ping so a stalled host cannot invent a huge advantage.
+        const MAX_ONE_WAY_MS: u128 = 250;
+        let ping = (self.round_trip_time / 2).min(MAX_ONE_WAY_MS) as i32;
         let remote_frame = self.last_recv_frame() + ((ping * self.fps as i32) / 1000);
         // Our frame "advantage" is how many frames behind the remote client we are. (It's an advantage because they will have to predict more often)
-        self.local_frame_advantage = remote_frame - local_frame;
+        self.local_frame_advantage =
+            (remote_frame - local_frame).clamp(i16::MIN as i32, i16::MAX as i32);
     }
 
     pub(crate) fn network_stats(&self) -> Result<NetworkStats, GgrsError> {
@@ -353,7 +351,7 @@ impl<T: Config> UdpProtocol<T> {
 
         self.state = ProtocolState::Disconnected;
         // schedule the timeout which will lead to shutdown
-        self.shutdown_timeout = Instant::now().add(Duration::from_millis(UDP_SHUTDOWN_TIMER));
+        self.shutdown_timeout = now().add(Duration::from_millis(UDP_SHUTDOWN_TIMER));
     }
 
     pub(crate) fn synchronize(&mut self) {
@@ -368,39 +366,45 @@ impl<T: Config> UdpProtocol<T> {
         self.time_sync_layer.average_frame_advantage()
     }
 
+    /// Frames this endpoint suggests stalling, or 0 for "do nothing".
+    pub(crate) fn recommend_frame_delay(&self) -> i32 {
+        // Idle gate on: never stall a player mid-motion. See `TimeSync`.
+        self.time_sync_layer.recommend_frame_delay(true)
+    }
+
     pub(crate) fn peer_addr(&self) -> T::Address {
         self.peer_addr.clone()
     }
 
     pub(crate) fn poll(&mut self, connect_status: &[ConnectionStatus]) -> Drain<'_, Event<T>> {
-        let now = Instant::now();
+        let t = now();
         match self.state {
             ProtocolState::Synchronizing => {
                 // some time has passed, let us send another sync request
-                if self.last_sync_request_time + SYNC_RETRY_INTERVAL < now {
+                if self.last_sync_request_time + SYNC_RETRY_INTERVAL < t {
                     self.send_sync_request();
                 }
             }
             ProtocolState::Running => {
                 // resend pending inputs, if some time has passed without sending or receiving inputs
-                if self.running_last_input_recv + RUNNING_RETRY_INTERVAL < now {
+                if self.running_last_input_recv + RUNNING_RETRY_INTERVAL < t {
                     self.send_pending_output(connect_status);
-                    self.running_last_input_recv = Instant::now();
+                    self.running_last_input_recv = t;
                 }
 
                 // periodically send a quality report
-                if self.running_last_quality_report + QUALITY_REPORT_INTERVAL < now {
+                if self.running_last_quality_report + QUALITY_REPORT_INTERVAL < t {
                     self.send_quality_report();
                 }
 
                 // send keep alive packet if we didn't send a packet for some time
-                if self.last_send_time + KEEP_ALIVE_INTERVAL < now {
+                if self.last_send_time + KEEP_ALIVE_INTERVAL < t {
                     self.send_keep_alive();
                 }
 
                 // trigger a NetworkInterrupted event if we didn't receive a packet for some time
                 if !self.disconnect_notify_sent
-                    && self.last_recv_time + self.disconnect_notify_start < now
+                    && self.last_recv_time + self.disconnect_notify_start < t
                 {
                     let duration: Duration = self
                         .disconnect_timeout
@@ -412,15 +416,14 @@ impl<T: Config> UdpProtocol<T> {
                 }
 
                 // if we pass the disconnect_timeout threshold, send an event to disconnect
-                if !self.disconnect_event_sent
-                    && self.last_recv_time + self.disconnect_timeout < now
+                if !self.disconnect_event_sent && self.last_recv_time + self.disconnect_timeout < t
                 {
                     self.event_queue.push_back(Event::Disconnected);
                     self.disconnect_event_sent = true;
                 }
             }
             ProtocolState::Disconnected => {
-                if self.shutdown_timeout < Instant::now() {
+                if self.shutdown_timeout < t {
                     self.state = ProtocolState::Shutdown;
                 }
             }
@@ -487,6 +490,7 @@ impl<T: Config> UdpProtocol<T> {
         // register the input and advantages in the time sync layer
         self.time_sync_layer.advance_frame(
             endpoint_data.frame,
+            &endpoint_data.bytes,
             self.local_frame_advantage,
             self.remote_frame_advantage,
         );
@@ -506,27 +510,53 @@ impl<T: Config> UdpProtocol<T> {
         let mut body = Input::default();
 
         if let Some(input) = self.pending_output.front() {
-            assert!(
-                self.last_acked_input.frame == NULL_FRAME
-                    || self.last_acked_input.frame + 1 == input.frame
-            );
+            // Contiguity is an invariant of a healthy sender; a barrier stall that
+            // still queued input would break it. Survive in release, panic in debug.
+            if !(self.last_acked_input.frame == NULL_FRAME
+                || self.last_acked_input.frame + 1 == input.frame)
+            {
+                debug_assert!(
+                    false,
+                    "pending output not contiguous: last_acked={} next={}",
+                    self.last_acked_input.frame, input.frame
+                );
+                warn!(
+                    "skipping send_pending_output: pending output not contiguous (last_acked={} next={})",
+                    self.last_acked_input.frame, input.frame
+                );
+                return;
+            }
             body.start_frame = input.frame;
 
-            // encode all pending inputs to a byte buffer
-            body.bytes = encode(
-                &self.last_acked_input.bytes,
-                self.pending_output.iter().map(|gi| &gi.bytes),
-            );
+            // Encode as many pending frames as fit MAX_PAYLOAD; leave the rest queued.
+            let mut frames = self.pending_output.len();
+            loop {
+                body.bytes = encode(
+                    &self.last_acked_input.bytes,
+                    self.pending_output.iter().take(frames).map(|gi| &gi.bytes),
+                );
+                if body.bytes.len() <= MAX_PAYLOAD || frames <= 1 {
+                    break;
+                }
+                frames /= 2;
+            }
+            if body.bytes.len() > MAX_PAYLOAD {
+                warn!(
+                    "single input frame encodes to {} bytes, over the {MAX_PAYLOAD}-byte payload limit",
+                    body.bytes.len()
+                );
+                return;
+            }
             trace!(
                 "Encoded {} bytes from {} pending output(s) into {} bytes",
                 {
                     let mut sum = 0;
-                    for gi in &self.pending_output {
+                    for gi in self.pending_output.iter().take(frames) {
                         sum += gi.bytes.len();
                     }
                     sum
                 },
-                self.pending_output.len(),
+                frames,
                 body.bytes.len()
             );
 
@@ -535,6 +565,8 @@ impl<T: Config> UdpProtocol<T> {
             connect_status.clone_into(&mut body.peer_connect_status);
 
             self.queue_message(MessageBody::Input(body));
+            // An Input already carries ack_frame, so a standalone InputAck is redundant.
+            self.last_ack_send_time = now();
         }
     }
 
@@ -544,6 +576,7 @@ impl<T: Config> UdpProtocol<T> {
         };
 
         self.queue_message(MessageBody::InputAck(body));
+        self.last_ack_send_time = now();
     }
 
     fn send_keep_alive(&mut self) {
@@ -551,7 +584,7 @@ impl<T: Config> UdpProtocol<T> {
     }
 
     fn send_sync_request(&mut self) {
-        self.last_sync_request_time = Instant::now();
+        self.last_sync_request_time = now();
         let random_number = rand::random::<u32>();
         self.sync_random_requests.insert(random_number);
         let body = SyncRequest {
@@ -561,7 +594,7 @@ impl<T: Config> UdpProtocol<T> {
     }
 
     fn send_quality_report(&mut self) {
-        self.running_last_quality_report = Instant::now();
+        self.running_last_quality_report = now();
         let body = QualityReport {
             frame_advantage: i16::try_from(
                 self.local_frame_advantage
@@ -581,7 +614,7 @@ impl<T: Config> UdpProtocol<T> {
         let header = MessageHeader { magic: self.magic };
         let msg = Message { header, body };
 
-        self.last_send_time = Instant::now();
+        self.last_send_time = now();
 
         // add the packet to the back of the send queue
         self.send_queue.push_back(msg);
@@ -607,7 +640,7 @@ impl<T: Config> UdpProtocol<T> {
         }
 
         // update time when we last received packages
-        self.last_recv_time = Instant::now();
+        self.last_recv_time = now();
 
         // if the connection has been marked as interrupted, send an event to signal we are receiving again
         if self.disconnect_notify_sent && self.state == ProtocolState::Running {
@@ -718,7 +751,7 @@ impl<T: Config> UdpProtocol<T> {
 
         // if we have the necessary input saved, we decode
         if let Some(decode_inp) = self.recv_inputs.get(&decode_frame) {
-            self.running_last_input_recv = Instant::now();
+            self.running_last_input_recv = now();
 
             let recv_inputs = match decode(&decode_inp.bytes, &body.bytes) {
                 Ok(inputs) => inputs,
@@ -757,8 +790,14 @@ impl<T: Config> UdpProtocol<T> {
                 }
             }
 
-            // send an input ack
-            self.send_input_ack();
+            // Prefer piggybacking the ack on the next Input. Only send a
+            // standalone InputAck when nothing is pending, or when the peer has
+            // gone long enough without an ack that it might disconnect us.
+            if self.pending_output.is_empty()
+                || self.last_ack_send_time + ACK_PIGGYBACK_WINDOW < now()
+            {
+                self.send_input_ack();
+            }
 
             // delete received inputs that are too old
             let last_recv_frame = self.last_recv_frame();

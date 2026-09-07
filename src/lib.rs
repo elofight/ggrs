@@ -120,7 +120,11 @@ pub use sessions::p2p_session::P2PSession;
 pub use sessions::p2p_spectator_session::SpectatorSession;
 pub use sessions::sync_test_session::SyncTestSession;
 pub use sync_layer::{GameStateAccessor, GameStateCell};
+pub use clock::{
+    advance_virtual_clock, start_virtual_clock, stop_virtual_clock, virtual_clock_active,
+};
 
+pub(crate) mod clock;
 pub(crate) mod error;
 pub(crate) mod frame_info;
 pub(crate) mod input_queue;

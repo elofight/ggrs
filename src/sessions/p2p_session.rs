@@ -12,14 +12,13 @@ use crate::{
 };
 use tracing::{debug, trace, warn};
 
+use crate::clock::now;
 use instant::{Duration, Instant};
 use std::collections::vec_deque::Drain;
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap};
-use std::convert::TryInto;
 
 const RECOMMENDATION_INTERVAL: Frame = 60;
-const MIN_RECOMMENDATION: u32 = 3;
 
 pub(crate) struct PlayerRegistry<T>
 where
@@ -326,8 +325,8 @@ impl<T: Config> P2PSession<T> {
             return Ok(requests);
         }
 
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
+        let deadline = now() + timeout;
+        while now() < deadline {
             self.poll_remote_clients();
             if self.lockstep_current_frame_confirmed() {
                 return self.advance_frame_after_poll();
@@ -1059,17 +1058,27 @@ impl<T: Config> P2PSession<T> {
         interval
     }
 
+    fn max_frame_recommendation(&self) -> i32 {
+        let mut frames = 0;
+        for endpoint in self.player_reg.remotes.values() {
+            for &handle in endpoint.handles() {
+                if !self.local_connect_status[handle].disconnected {
+                    frames = std::cmp::max(frames, endpoint.recommend_frame_delay());
+                }
+            }
+        }
+        frames
+    }
+
     fn check_wait_recommendation(&mut self) {
+        // Reported unconditionally: `frames_ahead()` is a diagnostic, so it
+        // should show the drift even on frames we choose not to correct.
         self.frames_ahead = self.max_frame_advantage();
-        if self.sync_layer.current_frame() > self.next_recommended_sleep
-            && self.frames_ahead >= MIN_RECOMMENDATION as i32
-        {
+        let skip_frames = self.max_frame_recommendation();
+        if self.sync_layer.current_frame() > self.next_recommended_sleep && skip_frames > 0 {
             self.next_recommended_sleep = self.sync_layer.current_frame() + RECOMMENDATION_INTERVAL;
             self.event_queue.push_back(GgrsEvent::WaitRecommendation {
-                skip_frames: self
-                    .frames_ahead
-                    .try_into()
-                    .expect("frames ahead is negative despite being positive."),
+                skip_frames: skip_frames as u32,
             });
         }
     }
